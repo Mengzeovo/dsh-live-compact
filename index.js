@@ -2994,6 +2994,42 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     return peers.length > 0;
   }
 
+  // Archive on the managed FIFO. No synchronous retry: a lost reply may still mean a committed pair.
+  async saveIngressAsync(agent, archive) {
+    if (this.disposed || this.standDown() || shadowAccessFused()) return;
+    const session = agent.session, sessionKey = session.id;
+    const state = this.sessionState.get(sessionKey);
+    if (!state || liveAgentOf(state) !== agent) return;
+    const shadow = shadowDirectory(), cap = shadowMaxBytes();
+    const saves = this.inflightSessionSaves ??= new Map();
+    saves.set(sessionKey, (saves.get(sessionKey) || 0) + 1);
+    try {
+      const pair = await runShadowWorker({
+        operation: "ingress", shadow, cap, sessionKey, ...archive,
+        protection: this.shadowProtection(state, session),
+      });
+      if (!pair?.fileId || !pair.metaId) return;
+      return {
+        current: () => agent.session === session && session.id === sessionKey &&
+          this.sessionState.get(sessionKey) === state && liveAgentOf(state) === agent &&
+          shadowDirectory() === shadow && shadowMaxBytes() === cap && !shadowAccessFused() &&
+          shadowFileIdentity(pair.file) === pair.fileId && shadowFileIdentity(pair.meta) === pair.metaId,
+        // Count only adopted previews. The decision log also rotates the root, so keep it off the Host.
+        record: (details) => {
+          const protection = this.shadowProtection(state, session);
+          protection.protectPaths.push(pair.file, pair.meta);
+          const warn = () => this.ctx.logger?.warn?.("Live Compact metrics unavailable");
+          runShadowWorker({ operation: "ingress-metrics", shadow, cap, sessionKey, details, protection })
+            .then((ok) => { if (!ok) warn(); }, warn);
+        },
+      };
+    } finally {
+      const left = (saves.get(sessionKey) || 1) - 1;
+      if (left) saves.set(sessionKey, left);
+      else saves.delete(sessionKey);
+    }
+  }
+
   recordDecision(state, record = {}) {
     const key = state?.key || DEFAULT_KEY;
     const session = liveAgentOf(state)?.session;

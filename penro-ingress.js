@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { resolve, sep } from "node:path";
 import { realpathSync } from "node:fs";
 import { paused } from "./penro-controls.js";
-import { archive } from "./penro-vault.js";
+import { archiveIngress } from "./penro-vault.js";
 import { validArchiveId } from "./penro-ids.js";
 import { shadowDirectory } from "./shadow.js";
 import { backgroundJobReceipt, exitCodeOf } from "./plan.js";
@@ -106,7 +106,16 @@ function pressureCandidate(exec, result, text, dispatches) {
   return pending.size === 0;
 }
 
+// Direct callers retain the synchronous contract. The tools hook dispatches the same plan to its worker.
 export function offload(engine, exec, result, controller, settings) {
+  const plan = prepareOffload(engine, exec, result, controller, settings);
+  if (!plan) return;
+  const { agent } = exec;
+  if (archiveIngress(agent.session, plan.archive, () => engine.shadowProtection(controller.state, agent.session)))
+    return plan.publish();
+}
+
+export function prepareOffload(engine, exec, result, controller, settings) {
   if (paused(controller.state)) return;
   const { name, callId, agent } = exec;
   const dispatches = name === "run_code" ? ptcDispatches(agent?.session, callId) : [];
@@ -168,27 +177,29 @@ export function offload(engine, exec, result, controller, settings) {
   ));
   if (!priced && (!candidate || total < 2 * measuredPreviewFloorBase(cost, bodyTokens) ||
       !engine.avoidsGuardedPressure(agent, request, total, cost))) return;
-  try {
-    archive(engine, agent, target, text, {
-      lengths: blocks.map((b) => b.text.length),
-      resultFrom: agent.session.seq,
-      previewSha256: createHash("sha256").update(preview).digest("hex"),
-    });
-  } catch (error) {
-    // One immutable archive per ID. Preserve a repeated result inline.
-    if (error.code === "EEXIST") return;
-    throw error;
-  }
-  controller.pending.set(target, policy.settings.preset === "experimental" ? policy.registerOffload() : controller.steps);
-  // Eviction drops only the reference; its recorded trial remains unchanged.
-  if (policy.settings.preset === "experimental")
-    while (controller.pending.size > MAX_TRACKED_OFFLOADS)
-      controller.pending.delete(controller.pending.keys().next().value);
-  controller.log("ingress-offload", {
-    target, ingressSavedTokens: total - cost, ...(!priced ? { reason: "append-only-pressure" } : {}),
-  });
+  // Check before a possible UTF-8 transfer replaces unpaired surrogates.
+  if (!text.isWellFormed()) return;
+  const extra = {
+    lengths: blocks.map((b) => b.text.length),
+    resultFrom: agent.session.seq,
+    previewSha256: createHash("sha256").update(preview).digest("hex"),
+  };
   return {
-    kind: "accept",
-    content: [{ type: "text", text: preview }, ...result.content.filter((b) => b.type !== "text")],
+    archive: { target, body: text, extra },
+    publish(record) {
+      if (exec.signal?.aborted || paused(controller.state) || controller.sealed(exec)) return;
+      controller.pending.set(target, policy.settings.preset === "experimental" ? policy.registerOffload() : controller.steps);
+      // Eviction drops only the reference; its recorded trial remains unchanged.
+      if (policy.settings.preset === "experimental")
+        while (controller.pending.size > MAX_TRACKED_OFFLOADS)
+          controller.pending.delete(controller.pending.keys().next().value);
+      controller.log("ingress-offload", {
+        target, ingressSavedTokens: total - cost, ...(!priced ? { reason: "append-only-pressure" } : {}),
+      }, record);
+      return {
+        kind: "accept",
+        content: [{ type: "text", text: preview }, ...result.content.filter((b) => b.type !== "text")],
+      };
+    },
   };
 }

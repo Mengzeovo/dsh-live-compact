@@ -408,7 +408,7 @@ export class PenroSessionController {
     // The next host boundary can await correctionFlush; keep an unobserved rejection contained.
     this.correctionFlush.catch(() => {});
   }
-  log(kind, details) {
+  log(kind, details, record) {
     const state = this.state;
     const count = {
       "ingress-offload": "ingressOffloadCount",
@@ -419,6 +419,7 @@ export class PenroSessionController {
     if (kind === "stage-fold") this.l3SinceAttach.commits++;
     state.ingressSavedTokens = (state.ingressSavedTokens ?? 0) + (details.ingressSavedTokens ?? 0);
     try {
+      if (record) return record(details);
       this.engine.recordDecision(state, { ...details, kind });
       recordHybridStats(shadowDirectory(), count, details.ingressSavedTokens ?? 0);
     } catch {

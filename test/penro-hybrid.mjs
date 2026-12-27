@@ -9,7 +9,7 @@ import { createUserMessage, isAgentLoopRequest } from "@deepseek-ai/dsh-llm";
 import { fidelityContract, POLICY_PRIORS } from "../penro-policy.js";
 import Engine, { isCheckpoint } from "../index.js";
 import { setup, persist, outerCall } from "./helpers/hybrid.mjs";
-import { sessionDir, shadowDirectory } from "../shadow.js";
+import { DECISIONS_NAME, readCutStats, sessionDir, shadowAccessFuseBuffer, shadowDirectory } from "../shadow.js";
 import { rawName } from "../raw.js";
 
 const block = (text) => ({ type: "text", text });
@@ -58,6 +58,103 @@ test("hybrid: separate engines admit one mid-turn maintenance per session step",
   x.round("later-complete-step");
   await other.tryMidTurnCut({ ...request, step: step + 2 }, x.session.seq);
   assert.deepEqual(calls, ["first", "other"], "a later completed step remains eligible");
+});
+
+test("hybrid: ingress archives and decision scans stay off the Host thread", async t => {
+  const x = await setup(t);
+  x.begin();
+  const read = fs.readdirSync;
+  let scans = 0;
+  const spy = t.mock.method(fs, "readdirSync", (path, ...args) => {
+    if (path === shadowDirectory()) scans++;
+    return read(path, ...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    const result = await ingress(x, "worker", huge);
+    assert.match(result.content[0].text, /shadow:ingress:worker/);
+    // A subsequent duplicate is a FIFO barrier for the adopted preview’s decision and statistics.
+    assert.equal((await ingress(x, "worker", huge)).content, undefined);
+    assert.equal(scans, 0);
+    const stats = readCutStats(shadowDirectory());
+    assert.equal(stats.ingressOffloadCount, 1);
+    assert.equal(stats.ingressSavedTokens, x.engine.stateFor(x.agent).ingressSavedTokens);
+    const log = fs.readFileSync(join(shadowDirectory(), DECISIONS_NAME), "utf8");
+    assert.equal(log.trim().split("\n").map(line => JSON.parse(line)).filter(row => row.kind === "ingress-offload").length, 1);
+    const page = await x.context({ action: "read", target: "ingress:worker#L6301-L6301" });
+    assert.equal(page.lines[0].text, "Error: first diagnostic");
+  } finally {
+    spy.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test("hybrid: unacknowledged or stale ingress never publishes or charges savings", async t => {
+  const x = await setup(t);
+  x.begin();
+  const engine = x.engine, state = engine.stateFor(x.agent);
+  const save = engine.saveIngressAsync.bind(engine);
+  const abort = new AbortController();
+  let afterSave;
+  const fuse = new Int32Array(shadowAccessFuseBuffer());
+  const original = x.agent.ctx;
+  const previous = process.env.SPINE_SHADOW_MAX_BYTES;
+  const root = shadowDirectory();
+  let receipts = 0;
+  t.mock.method(engine, "saveIngressAsync", async (...args) => {
+    const receipt = await save(...args);
+    if (receipt) receipts++;
+    afterSave();
+    return receipt;
+  });
+  const cases = [
+    ["abort", () => abort.abort()],
+    ["freeze", () => { state.frozen = true; }],
+    ["disable", () => { engine.liveConfig = { ingressOffload: false }; }],
+    ["owner", () => { x.agent.ctx = { get: () => ({}) }; }],
+    ["session", () => { x.agent.session = { id: x.session.id }; }],
+    ["limit", () => { process.env.SPINE_SHADOW_MAX_BYTES = "4096"; }],
+    ["root", () => { process.env.SPINE_SHADOW_DIR = join(root, "other"); }],
+    ["lost", () => { throw Object.assign(Error("lost receipt"), { code: "ESHADOWWORKER" }); }],
+    ["fuse", () => { Atomics.store(fuse, 0, 1); }],
+  ];
+  for (const [id, change] of cases) {
+    afterSave = change;
+    try {
+      const extra = id === "abort" ? { exec: { signal: abort.signal } } : {};
+      assert.equal((await ingress(x, id, huge, "bash", extra)).content, undefined, id);
+      assert.equal(state.penro.pending.size, 0, id);
+      assert.equal(state.ingressOffloadCount ?? 0, 0, id);
+      assert.equal(readCutStats(root).ingressOffloadCount ?? 0, 0, id);
+      assert.equal(engine.inflightSessionSaves.size, 0, id);
+    } finally {
+      x.agent.ctx = original;
+      x.agent.session = x.session;
+      process.env.SPINE_SHADOW_DIR = root;
+      if (previous === undefined) delete process.env.SPINE_SHADOW_MAX_BYTES;
+      else process.env.SPINE_SHADOW_MAX_BYTES = previous;
+      state.frozen = false;
+      engine.liveConfig = {};
+      if (id === "fuse") Atomics.store(fuse, 0, 0);
+    }
+  }
+  assert.equal(receipts, cases.length);
+  assert.equal(fs.existsSync(join(root, DECISIONS_NAME)), false);
+});
+
+test("hybrid: a warm ingress worker cannot use a stale larger capacity", async t => {
+  const x = await setup(t);
+  x.begin();
+  const previous = process.env.SPINE_SHADOW_MAX_BYTES;
+  try {
+    assert.ok((await ingress(x, "initial", huge)).content);
+    process.env.SPINE_SHADOW_MAX_BYTES = "4096";
+    assert.equal((await ingress(x, "too-big", huge)).content, undefined);
+    assert.equal(x.engine.stateFor(x.agent).ingressOffloadCount, 1);
+  } finally {
+    if (previous === undefined) delete process.env.SPINE_SHADOW_MAX_BYTES;
+    else process.env.SPINE_SHADOW_MAX_BYTES = previous;
+  }
 });
 
 test("hybrid: ingress is reversible, session scoped, and fails open", async (t) => {

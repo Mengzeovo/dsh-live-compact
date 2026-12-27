@@ -5,7 +5,7 @@ import { hybridSettings } from "./settings.js";
 import { isBridgeCallId, MAX_FOLD_CHANGES, PenroSessionController } from "./penro-fold.js";
 import { changeControls, controlStatus, paused } from "./penro-controls.js";
 import { registerLiveCompactDock } from "./penro-dock.js";
-import { offload } from "./penro-ingress.js";
+import { prepareOffload } from "./penro-ingress.js";
 import { captureLegacyKind } from "./penro-ingress-kind.js";
 
 const registries = new WeakMap(),
@@ -133,13 +133,19 @@ function register(tools, engines, pairing) {
       }
       if (decision?.kind !== "accept" || "value" in decision || "content" in decision) return decision;
       try {
-        const replacement = offload(
+        const plan = prepareOffload(
           engine,
           exec,
           result,
           sessionController(engine, exec.agent, pairing),
           hybridSettings(engine.liveConfig),
         );
+        if (!plan) return decision;
+        const receipt = await engine.saveIngressAsync(exec.agent, plan.archive);
+        // No await between checking the current owner, publishing and queuing statistics.
+        if (!receipt || owner(exec.agent) !== engine || !hybridSettings(engine.liveConfig).ingressOffload ||
+            !receipt.current()) return decision;
+        const replacement = plan.publish(receipt.record);
         return replacement ? { ...decision, ...replacement } : decision;
       } catch (error) {
         engine.ctx.logger?.warn?.(
